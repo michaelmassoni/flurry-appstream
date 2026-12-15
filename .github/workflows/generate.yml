@@ -69,8 +69,14 @@ jobs:
           rev=$(jq -r .revision dist/manifest.json)
           tag="$CHANNEL-$(date -u +%Y-%m-%d)-${rev:0:7}"
           notes=$(jq -r '"nixpkgs \(.revision) (\(.channel)), generated \(.generated).\n\n\(.components) components for \(.attributes) package attributes, from \(.packages) store paths; \(.synthesized) from desktop files only.\n\nDownload `\(.file)` (sha256 \(.sha256)), or always the newest: https://github.com/${{ github.repository }}/releases/latest/download/\(.file)"' dist/manifest.json)
-          gh release create "$tag" dist/swcatalog-*.tar.zst dist/manifest.json \
-            --title "$CHANNEL $(date -u +%Y-%m-%d)" --notes "$notes" --latest
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Regenerated for the same revision on the same day (a generator fix): replace its files
+            gh release upload "$tag" dist/swcatalog-*.tar.zst dist/manifest.json --clobber
+            gh release edit "$tag" --notes "$notes" --latest
+          else
+            gh release create "$tag" dist/swcatalog-*.tar.zst dist/manifest.json \
+              --title "$CHANNEL $(date -u +%Y-%m-%d)" --notes "$notes" --latest
+          fi
 
       - name: Save state
         if: always() && steps.generate.outcome != 'skipped'
