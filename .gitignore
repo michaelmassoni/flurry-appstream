@@ -1,0 +1,5 @@
+state/
+dist/
+result
+__pycache__/
+*.tmp/

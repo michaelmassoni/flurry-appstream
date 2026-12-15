@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flurry-appstream"
+version = "0.1.0"
+description = "AppStream data for NixOS channels, generated from the binary cache"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.14"
+dependencies = ["brotli", "pillow"]
+
+[project.scripts]
+flurry-appstream = "flurry_appstream.__main__:main"
+
+[tool.setuptools]
+packages = ["flurry_appstream"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

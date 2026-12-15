@@ -1,0 +1,97 @@
+name: Generate
+
+on:
+  schedule:
+    - cron: "23 4 * * 1" # Mondays
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if the channel hasn't moved since the last release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # releases
+  actions: write # re-dispatching a run that ran out of time
+
+concurrency:
+  group: generate
+  cancel-in-progress: false
+
+env:
+  CHANNEL: nixos-unstable
+  GH_TOKEN: ${{ github.token }}
+  # Releases to keep besides the newest (and the state release)
+  KEEP: 8
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build
+        run: nix build .# --print-build-logs
+
+      # The cache kept between runs: listing verdicts and every composed package, by name.
+      # It lives in a prerelease called "state" so it never becomes the latest release.
+      - name: Restore state
+        run: |
+          mkdir -p state
+          if gh release download state --pattern state.tar.zst --dir . 2>/dev/null; then
+            tar --zstd -xf state.tar.zst
+            rm state.tar.zst
+            du -sh state
+          else
+            echo "No state yet: this is a first run"
+          fi
+
+      - name: Generate
+        id: generate
+        run: |
+          set +e
+          ./result/bin/flurry-appstream --channel "$CHANNEL" --state state --out dist \
+            --time-limit 270 ${{ inputs.force && '--force' || '' }}
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          # 2: out of time, progress kept; carried on below
+          [ $code -eq 0 ] || [ $code -eq 2 ]
+
+      - name: Publish
+        id: publish
+        if: steps.generate.outputs.code == '0' && hashFiles('dist/manifest.json') != ''
+        run: |
+          rev=$(jq -r .revision dist/manifest.json)
+          tag="$CHANNEL-$(date -u +%Y-%m-%d)-${rev:0:7}"
+          notes=$(jq -r '"nixpkgs \(.revision) (\(.channel)), generated \(.generated).\n\n\(.components) components for \(.attributes) package attributes, from \(.packages) store paths; \(.synthesized) from desktop files only.\n\nDownload `\(.file)` (sha256 \(.sha256)), or always the newest: https://github.com/${{ github.repository }}/releases/latest/download/\(.file)"' dist/manifest.json)
+          gh release create "$tag" dist/swcatalog-*.tar.zst dist/manifest.json \
+            --title "$CHANNEL $(date -u +%Y-%m-%d)" --notes "$notes" --latest
+
+      - name: Save state
+        if: always() && steps.generate.outcome != 'skipped'
+        run: |
+          [ -d state ] || exit 0
+          # Not published after all: let the next run publish this revision
+          if [ "${{ steps.publish.outcome }}" = failure ]; then rm -f state/last-*.json; fi
+          tar --zstd -cf state.tar.zst state
+          du -sh state.tar.zst
+          gh release view state >/dev/null 2>&1 || \
+            gh release create state --prerelease --title "Generator state" \
+              --notes "The generator's cache between runs. Not for use: download a dated release instead."
+          gh release upload state state.tar.zst --clobber
+
+      - name: Prune old releases
+        if: steps.generate.outputs.code == '0'
+        run: |
+          gh release list --limit 200 --json tagName --jq '.[].tagName' \
+            | grep "^$CHANNEL-" | sort -r | tail -n +$((KEEP + 2)) \
+            | xargs -r -n1 gh release delete --cleanup-tag --yes
+
+      - name: Carry on in a new run
+        if: steps.generate.outputs.code == '2'
+        run: gh workflow run generate.yml --ref "${{ github.ref_name }}" -f force=${{ inputs.force || false }}
