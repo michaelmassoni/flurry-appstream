@@ -22,7 +22,8 @@ from PIL import Image
 from . import http
 from .store import File, Listings, read_files
 
-GENERATOR = 1  # bump to recompose every package
+GENERATOR = 2  # bump to recompose every package (from the collected files, if COLLECTOR is the same)
+COLLECTOR = 1  # bump when collect() changes, to download every package again
 SYNTHESIZED = "flurry::synthesized"
 ICON_EXTS = (".png", ".svg", ".svgz", ".xpm")
 MAX_FILE = 8 << 20
@@ -192,6 +193,10 @@ def collect(listings: Listings, base: str, result: Result) -> dict[str, bytes]:
                 by_stem.setdefault(_stem(leaf).lower(), []).append(f"pixmaps/{leaf}")
                 extra.append(f)
                 new = _stem(leaf)
+            elif _stem(leaf).lower() in by_stem:
+                new = _stem(leaf)  # a path outside the store, like /usr/share/...: use the package's own
+            else:
+                new = next((n for n in _icon_fallbacks(path, metainfo_ids) if n.lower() in by_stem), None)
         elif _stem(icon).lower() in by_stem:
             new = _stem(icon)
         else:
@@ -211,10 +216,13 @@ def collect(listings: Listings, base: str, result: Result) -> dict[str, bytes]:
     return files
 
 
+COMPOSE_SIZES = {64, 128, 256, 512}
+
+
 def _hicolor_size(path: str) -> int:
-    """The pixel size of an icon under icons/hicolor/<NxN>/, 0 for others, a lot for scalable."""
+    """The pixel size of an icon under icons/hicolor/<NxN>/apps/, 0 for others, a lot for scalable."""
     parts = path.split("/")
-    if len(parts) < 3 or parts[:2] != ["icons", "hicolor"]:
+    if len(parts) < 5 or parts[:2] != ["icons", "hicolor"] or parts[3] != "apps":
         return 0
     if parts[2] == "scalable":
         return 1 << 16
@@ -233,7 +241,8 @@ def _normalize_icons(files: dict[str, bytes]) -> dict[str, bytes]:
             stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
             icons.setdefault(stem, []).append(path)
     for stem, paths in icons.items():
-        if any(_hicolor_size(p) >= 64 and not p.endswith(".xpm") for p in paths):
+        # Icons compose will find: in apps/, at a size it looks for (or scalable)
+        if any(_hicolor_size(p) in COMPOSE_SIZES | {1 << 16} and not p.endswith(".xpm") for p in paths):
             continue
         svg = next((p for p in paths if p.endswith((".svg", ".svgz"))), None)
         if svg:
@@ -253,10 +262,54 @@ def _normalize_icons(files: dict[str, bytes]) -> dict[str, bytes]:
         size, img = best
         side = 128 if size >= 128 else 64  # sizes compose looks for
         if img.size != (side, side):
-            img = img.resize((side, side), Image.Resampling.LANCZOS)
+            # Scale to fit, centred on a transparent square
+            scale = side / max(img.size)
+            img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                             Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (side, side))
+            canvas.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+            img = canvas
         buf = io.BytesIO()
         img.save(buf, "PNG")
         out[f"icons/hicolor/{side}x{side}/apps/{stem}.png"] = buf.getvalue()
+    return out
+
+
+_LAUNCHABLE = re.compile(rb"<launchable\b[^>]*type=\"desktop-id\"[^>]*>([^<]*)</launchable>")
+
+
+def _prepare_metainfo(files: dict[str, bytes]) -> dict[str, bytes]:
+    """Readies metainfo for compose:
+    - legacy share/appdata files go where compose reads them (share/metainfo);
+    - repeated <launchable> lines go, as compose rejects the component for them;
+    - a launchable naming a desktop file the package doesn't have is pointed at the one it
+      does have, when that's clear (one named after the component, or the only one)."""
+    desktops = {p.split("/", 1)[1] for p in files if p.startswith("applications/")}
+    out = {}
+    for path, data in files.items():
+        if path.startswith(("metainfo/", "appdata/")):
+            cid = (re.search(rb"<id>\s*([^<\s]+)\s*</id>", data) or [None, b""])[1].decode(errors="replace")
+            seen = set()
+
+            def fix(m, seen=seen, cid=cid):
+                key = b" ".join(m.group(0).split())
+                if key in seen:
+                    return b""
+                seen.add(key)
+                target = m.group(1).decode(errors="replace").strip()
+                if target in desktops or not desktops:
+                    return m.group(0)
+                named = cid.removesuffix(".desktop") + ".desktop"
+                better = named if named in desktops else (next(iter(desktops)) if len(desktops) == 1 else None)
+                if better is None:
+                    return m.group(0)
+                return m.group(0).replace(m.group(1), better.encode())
+
+            data = _LAUNCHABLE.sub(fix, data)
+            path = "metainfo/" + path.split("/", 1)[1]
+            if path in out:
+                continue  # the same file in both places: metainfo wins
+        out[path] = data
     return out
 
 
@@ -282,7 +335,7 @@ def compose(files: dict[str, bytes], result: Result, dest: Path) -> None:
 
     with tempfile.TemporaryDirectory(prefix="flurry-appstream-") as tmp:
         tmp = Path(tmp)
-        for path, data in {**_normalize_icons(files), **extra}.items():
+        for path, data in {**_prepare_metainfo(_normalize_icons(files)), **extra}.items():
             target = tmp / "root" / "share" / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -326,29 +379,51 @@ def compose(files: dict[str, bytes], result: Result, dest: Path) -> None:
         result.components = len(comps)
 
 
+def _load_sources(pkg: Path) -> dict[str, bytes] | None:
+    """The files collected for a package earlier, if this collector version made them."""
+    try:
+        info = json.loads((pkg / "info.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if info.get("collector") != COLLECTOR:
+        return None
+    src = pkg / "src"
+    if not src.is_dir():
+        return {}
+    return {p.relative_to(src).as_posix(): p.read_bytes() for p in sorted(src.rglob("*")) if p.is_file()}
+
+
 def process(base: str, state: Path) -> Result:
+    """Collects (or reuses the collected files) and composes one store path."""
     result = Result(base)
-    listings = Listings()
     dest = state / "packages" / result.name
-    for attempt in range(3):
-        try:
-            files = collect(listings, base, result)
-            break
-        except (http.HTTPError, EOFError, OSError, ValueError, zstd.ZstdError) as e:
-            result.error = f"{type(e).__name__}: {e}"
-            result.downloaded = 0
-    else:
-        return result
-    result.error = None
+    files = _load_sources(dest)
+    if files is None:
+        listings = Listings()
+        for _attempt in range(3):
+            try:
+                files = collect(listings, base, result)
+                break
+            except (http.HTTPError, EOFError, OSError, ValueError, zstd.ZstdError) as e:
+                result.error = f"{type(e).__name__}: {e}"
+                result.downloaded = 0
+        else:
+            return result
+        result.error = None
     tmp = dest.with_name(dest.name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     if files:
         compose(files, result, tmp)
+        for path, data in files.items():
+            target = tmp / "src" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
     else:
         tmp.mkdir(parents=True)
         (tmp / "components.xml").write_text("<?xml version='1.0' encoding='utf-8'?>\n<components />")
     info = {
         "generator": GENERATOR,
+        "collector": COLLECTOR,
         "store_path": base,
         "downloaded": result.downloaded,
         "components": result.components,

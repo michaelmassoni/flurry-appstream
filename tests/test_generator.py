@@ -234,3 +234,40 @@ def test_add_offsets_matches_the_nar_format():
         for part in path.split("/"):
             node = node["entries"][part]
         assert nar[node["narOffset"]:node["narOffset"] + node["size"]] == content
+
+
+def test_prepare_metainfo_moves_appdata_and_drops_repeated_launchables():
+    meta = (b'<component><id>a</id><launchable type="desktop-id">a.desktop</launchable>\n'
+            b'<launchable  type="desktop-id">a.desktop</launchable></component>')
+    out = package._prepare_metainfo({"appdata/a.appdata.xml": meta, "applications/a.desktop": b""})
+    assert set(out) == {"metainfo/a.appdata.xml", "applications/a.desktop"}
+    assert out["metainfo/a.appdata.xml"].count(b"<launchable") == 1
+
+
+@pytest.mark.skipif(shutil.which("appstreamcli") is None, reason="needs appstreamcli")
+def test_process_recomposes_from_collected_files(tmp_path, monkeypatch):
+    files = {"applications/tool.desktop": DESKTOP, "icons/hicolor/64x64/apps/tool.png": _png(64)}
+    calls = []
+    monkeypatch.setattr(package, "collect", lambda listings, base, result: calls.append(base) or files)
+    base = "y" * 32 + "-tool-2"
+    assert package.process(base, tmp_path).components == 1
+    monkeypatch.setattr(package, "GENERATOR", package.GENERATOR + 1)
+    assert package.cached(tmp_path, "tool-2") is None
+    assert package.process(base, tmp_path).components == 1
+    assert calls == [base]  # the second time from the collected files, without downloading
+
+
+def test_prepare_metainfo_repoints_a_launchable_to_the_real_desktop_file():
+    meta = b'<component><id>org.example.App</id><launchable type="desktop-id">app.desktop</launchable></component>'
+    files = {"metainfo/a.xml": meta, "applications/org.example.App.desktop": b"", "applications/b.desktop": b""}
+    assert b">org.example.App.desktop<" in package._prepare_metainfo(files)["metainfo/a.xml"]
+
+
+def test_normalize_icons_uses_only_sizes_compose_finds():
+    big = io.BytesIO()
+    Image.new("RGBA", (1024, 512), "red").save(big, "PNG")
+    out = package._normalize_icons({"icons/hicolor/1024x1024/apps/code.png": big.getvalue(),
+                                    "icons/hicolor/scalable/stock/media/burn.svg": b"<svg/>"})
+    img = Image.open(io.BytesIO(out["icons/hicolor/128x128/apps/code.png"]))
+    assert img.size == (128, 128) and img.getpixel((64, 10))[3] == 0  # letterboxed, not stretched
+    assert "icons/hicolor/scalable/apps/burn.svg" in out
